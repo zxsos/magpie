@@ -563,6 +563,24 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	}
 	names := map[string]string{}
 	var contents []map[string]any
+	var pending []map[string]any // tool images and user text held past consecutive tool responses
+	appendTurn := func(role string, ps []map[string]any) {
+		if len(ps) == 0 {
+			return
+		}
+		if n := len(contents); n > 0 && contents[n-1]["role"] == role && (role != "user" || hasResponse(contents[n-1]["parts"].([]map[string]any)) == hasResponse(ps)) {
+			contents[n-1]["parts"] = append(contents[n-1]["parts"].([]map[string]any), ps...)
+			return
+		}
+		contents = append(contents, map[string]any{"role": role, "parts": ps})
+	}
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		appendTurn("user", pending)
+		pending = nil
+	}
 	msgs := dropSecondAnswers(r.Messages)
 	if ag {
 		// a model turn that carried its call written out in the text goes
@@ -691,15 +709,17 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 			}
 			parts = append(append(lead, after...), rest...)
 		}
+		if len(parts) == 0 {
+			continue
+		}
 		// what the user said goes in a turn of its own after the tools'
 		// responses: Gemini answers a turn mixing a functionResponse with
 		// text "Requests ending with a model turn are not supported" (#1533,
 		// yycsyu: Codex's compaction prompt after a tool's output), and takes
 		// the two as separate turns. A Claude model on Antigravity keeps them
 		// in one, the tool_result turn Anthropic reads them as.
-		var said []map[string]any
 		if role == "user" && !(ag && claude) && hasResponse(parts) {
-			var tools, images []map[string]any
+			var tools, images, said []map[string]any
 			for i, part := range parts {
 				switch {
 				case part["functionResponse"] != nil:
@@ -709,27 +729,23 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				case toolImage[i]:
 					// Vertex AI turns a response turn with an image in
 					// it away the same way (Codex's view_image: "Viewed
-					// an image", then the 400; Voo_Ler on X): the image
-					// goes in the user turn after the response
+					// an image", then the 400; Voo_Ler on X): hold them
+					// until every response of the call turn is in (#6799),
+					// then emit them in a user turn of their own.
 					images = append(images, part)
 				default:
 					said = append(said, part)
 				}
 			}
 			said = append(images, said...)
-			parts = tools
+			appendTurn(role, tools)
+			pending = append(pending, said...)
+			continue
 		}
-		for _, ps := range [][]map[string]any{parts, said} {
-			if len(ps) == 0 {
-				continue
-			}
-			if n := len(contents); n > 0 && contents[n-1]["role"] == role && (role != "user" || hasResponse(contents[n-1]["parts"].([]map[string]any)) == hasResponse(ps)) {
-				contents[n-1]["parts"] = append(contents[n-1]["parts"].([]map[string]any), ps...)
-				continue
-			}
-			contents = append(contents, map[string]any{"role": role, "parts": ps})
-		}
+		flushPending()
+		appendTurn(role, parts)
 	}
+	flushPending()
 	contents = pairFunctionTurns(contents, ag, ag && claude)
 	if len(contents) > 0 && contents[0]["role"] == "model" {
 		// Gemini turns away a history that opens with the model's turn
