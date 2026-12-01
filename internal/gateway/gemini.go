@@ -138,7 +138,7 @@ func geminiBodyEffort(body []byte) string {
 // {parts:[{text}]}. droid sends no stream field; Factory answers SSE either
 // way, and a client that asked for JSON is given it after the fact.
 func buildGemini(r *Request, model string) ([]byte, error) {
-	req, err := geminiRequest(r, model, "gemini")
+	req, err := geminiRequest(r, model, "gemini-api")
 	if err != nil {
 		return nil, err
 	}

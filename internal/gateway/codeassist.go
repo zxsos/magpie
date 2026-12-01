@@ -543,11 +543,13 @@ func buildCodeAssist(r *Request, model, agent string) []byte {
 // with that same id and would otherwise work it out a second time. There is
 // no model but that id in here: on Antigravity the two differ, and the one
 // the request goes out under is the one everything below is shaped from.
-// agent "vertex" is Vertex AI's request (buildVertex).
+// agent "vertex" is Vertex AI's request (buildVertex), and "gemini-api" is
+// the direct Gemini API's request (buildGemini).
 func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 	r = responseInstructions(r)
 	ag := agent == "antigravity"
 	vx := agent == "vertex"
+	splitToolImages := vx || agent == "gemini-api"
 	at := "" // the level the id says it thinks at
 	if ag {
 		if _, l, ok := antigravityBaseOf(sent); ok {
@@ -724,14 +726,14 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				switch {
 				case part["functionResponse"] != nil:
 					tools = append(tools, part)
-				case toolImage[i] && !vx:
+				case toolImage[i] && !splitToolImages:
 					tools = append(tools, part)
 				case toolImage[i]:
-					// Vertex AI turns a response turn with an image in
-					// it away the same way (Codex's view_image: "Viewed
-					// an image", then the 400; Voo_Ler on X): hold them
-					// until every response of the call turn is in (#6799),
-					// then emit them in a user turn of their own.
+					// Vertex AI and direct Gemini API servers enforcing its turn
+					// rules turn a response turn with an image/audio in it away
+					// the same way (#4069, #8446, #5820): hold them until every
+					// response of the call turn is in (#6799), then emit them
+					// in a user turn of their own.
 					images = append(images, part)
 				default:
 					said = append(said, part)

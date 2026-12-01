@@ -249,14 +249,14 @@ func TestGeminiToolResponseTurnHoldsNoText(t *testing.T) {
 			continue
 		}
 		tools, said := q.Contents[2], q.Contents[3]
-		if name == "vertex" {
-			// Vertex AI takes no image in a response turn: it goes with
-			// what the user said, in the turn after
+		if name == "vertex" || name == "gemini" {
+			// Vertex AI and the direct Gemini API take no image in a response
+			// turn: it goes with what the user said, in the turn after
 			if len(tools.Parts) != 2 || tools.Parts[0]["functionResponse"] == nil || tools.Parts[1]["functionResponse"] == nil {
-				t.Errorf("vertex: the tools' turn is %v", tools)
+				t.Errorf("%s: the tools' turn is %v", name, tools)
 			}
 			if said.Role != "user" || len(said.Parts) != 2 || said.Parts[0]["inlineData"] == nil || said.Parts[1]["text"] != codexCompactPrompt {
-				t.Errorf("vertex: the user's turn after it is %v", said)
+				t.Errorf("%s: the user's turn after it is %v", name, said)
 			}
 			continue
 		}
