@@ -279,6 +279,11 @@ func consultFor(q *Request, said []Part, ask string, maxTokens int) *Request {
 	c.Advisor, c.WebSearch, c.Stream, c.Format = "", false, false, nil
 	c.Thinking, c.ThinkOff, c.Effort = false, false, ""
 	c.Metadata = nil
+	c.CacheKey = ""
+	c.Fast, c.Ultrafast, c.OwnTier, c.Tier = false, false, false, ""
+	c.Include, c.ClientMetadata, c.Text, c.AccessPrograms = nil, nil, nil, nil
+	c.Resume, c.instructionsKept, c.LoadedInPlace = false, false, false
+	c.GeminiCompat, c.openCodeOut, c.strictSaid, c.signer = false, 0, false, ""
 	c.MaxTokens = maxTokens
 	c.ToolChoice = "none"
 	c.Tools = slices.DeleteFunc(slices.Clone(q.Tools), func(t Tool) bool { return t.Name == advisorTool })
@@ -340,11 +345,12 @@ func adviseLog(model, code string, took time.Duration, what string) {
 func (s *Server) advise(ctx context.Context, q *Request, said []Part, model string) (string, error) {
 	began := time.Now()
 	maxTokens := advisorMaxTokens(model)
-	body := buildAnthropic(adviceFor(q, said, maxTokens), model)
+	proto := s.AskProtocol(model)
+	body, askURL := consultBody(proto, adviceFor(q, said, maxTokens), model)
 	// the caller named the advisor's model, not magpie's settings, so it is
 	// asked as the caller: the key's models and limits hold it (no
 	// magpieChose, which a search's or a title's model takes)
-	r, err := http.NewRequestWithContext(ownAsk(ctx), http.MethodPost, "http://magpie/v1/messages", nil)
+	r, err := http.NewRequestWithContext(ownAsk(ctx), http.MethodPost, askURL, nil)
 	if err != nil {
 		adviseLog(model, "unavailable", time.Since(began), err.Error())
 		return "", errAdvice{"unavailable", err}
@@ -352,32 +358,20 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("User-Agent", AdvisorAgent)
 	w := httptest.NewRecorder()
-	s.serve(w, r, provider.Anthropic, body)
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-		StopReason string `json:"stop_reason"`
-		Usage      struct {
-			Output int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code >= 300 || out.Error != nil {
+	s.serve(w, r, proto, body)
+	out, err := parseConsultReply(proto, w.Body.Bytes())
+	if err != nil || w.Code >= 300 || out.hasErr {
 		// A group tries its next member when one ends empty. If every member
 		// spends its whole output on reasoning, the last cut-void comes back
 		// as an error even though Anthropic's advisor contract treats reaching
 		// the output limit as a normal truncated result.
-		if w.Code >= 300 && strings.Contains(string(w.Body.Bytes()), cutVoidWords) {
+		if w.Code >= 300 && CutVoid(w.Body.Bytes()) {
 			adviseLog(model, "truncated", time.Since(began), fmt.Sprintf("it reached its output limit before returning advice (%s)", cutVoidWords))
 			return adviceTruncated, nil
 		}
-		msg := http.StatusText(w.Code)
-		if out.Error != nil && out.Error.Message != "" {
-			msg = out.Error.Message
+		msg := out.errMsg
+		if msg == "" {
+			msg = provider.APIError(w.Body.Bytes(), http.StatusText(w.Code))
 		}
 		code := "unavailable"
 		switch {
@@ -402,29 +396,19 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		adviseLog(model, code, time.Since(began), what)
 		return "", errAdvice{code, fmt.Errorf("%s: %s", model, msg)}
 	}
-	var text strings.Builder
-	for _, b := range out.Content {
-		if b.Type == "text" {
-			text.WriteString(b.Text)
-		}
-	}
-	advice := strings.TrimSpace(text.String())
+	advice := strings.TrimSpace(out.text)
 	if advice == "" {
-		if out.StopReason == "max_tokens" {
+		if out.stop == "max_tokens" {
 			adviseLog(model, "truncated", time.Since(began), fmt.Sprintf("it reached its output limit before returning advice (%d output tokens of %d)",
-				out.Usage.Output, maxTokens))
+				out.output, maxTokens))
 			return adviceTruncated, nil
 		}
 		// the call ran and was billed, but nothing came back to give the
 		// model: the shape that left no trace anywhere (#7354). How it
 		// ended, what it wrote and how much tell a reply cut at max_tokens
 		// (its words spent on thinking) from one that said nothing
-		kinds := make([]string, 0, len(out.Content))
-		for _, b := range out.Content {
-			kinds = append(kinds, b.Type)
-		}
 		adviseLog(model, "unavailable", time.Since(began), fmt.Sprintf("it answered with no advice (stop_reason %q, %d output tokens of %d, blocks %v)",
-			out.StopReason, out.Usage.Output, maxTokens, kinds))
+			out.stop, out.output, maxTokens, out.kinds))
 		return "", errAdvice{"unavailable", fmt.Errorf("%s said nothing", model)}
 	}
 	return advice, nil

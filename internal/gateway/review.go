@@ -493,33 +493,23 @@ func (s *Server) review(ctx context.Context, c *Request, model string) (redo boo
 	ctx, cancel := context.WithTimeout(ctx, reviewWait)
 	defer cancel()
 	began := time.Now()
-	body := buildAnthropic(c, model)
-	r, err := http.NewRequestWithContext(ownAsk(ctx), http.MethodPost, "http://magpie/v1/messages", nil)
+	proto := s.AskProtocol(model)
+	body, reviewURL := consultBody(proto, c, model)
+	r, err := http.NewRequestWithContext(ownAsk(ctx), http.MethodPost, reviewURL, nil)
 	if err != nil {
 		return false, "", err
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("User-Agent", ReviewAgent)
 	w := httptest.NewRecorder()
-	s.serve(w, r, provider.Anthropic, body)
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code >= 300 {
-		err = fmt.Errorf("%s: %d %s", model, w.Code, provider.APIError(w.Body.Bytes(), http.StatusText(w.Code)))
+	s.serve(w, r, proto, body)
+	out, err := parseConsultReply(proto, w.Body.Bytes())
+	if err != nil || w.Code >= 300 || out.hasErr {
+		err = fmt.Errorf("%s: %d %s", model, w.Code, provider.APIError(w.Body.Bytes(), cmp.Or(out.errMsg, http.StatusText(w.Code))))
 		log.Printf("review: asking %s failed in %s, the reply goes as it is: %s", model, time.Since(began).Round(time.Millisecond), logSafe(err.Error()))
 		return false, "", err
 	}
-	var said bytes.Buffer
-	for _, b := range out.Content {
-		if b.Type == "text" {
-			said.WriteString(b.Text)
-		}
-	}
-	redo, why = reviewVerdict(said.String())
+	redo, why = reviewVerdict(out.text)
 	return redo, why, nil
 }
 

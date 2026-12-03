@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -738,5 +740,145 @@ func TestStepOf(t *testing.T) {
 	resp := `{"id":"r","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Let me look again."}]},{"type":"function_call","call_id":"c1","name":"ls","arguments":"{\"path\":\"src\"}"}]}`
 	if step, ok := stepOf(provider.Responses, []byte(resp)); !ok || !strings.Contains(step, "Let me look again.") || !strings.Contains(step, `[calls ls: {"path":"src"}]`) {
 		t.Fatalf("responses: %v %q", ok, step)
+	}
+}
+
+// #8870: review asks the reviewer model in its provider's own API (AskProtocol)
+// without prompt_cache_key (even when the client request carried one), and
+// strips leading <think> blocks on Chat before reading REDO verdicts.
+func TestReviewInTheProvidersAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		proto    provider.Protocol
+		wantPath string
+	}{
+		{name: "chat", proto: provider.Chat, wantPath: "/v1/chat/completions"},
+		{name: "responses", proto: provider.Responses, wantPath: "/v1/responses"},
+		{name: "anthropic", proto: provider.Anthropic, wantPath: "/v1/messages"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			reviewedTurns.Lock()
+			reviewedTurns.m = map[string]reviewedTurn{}
+			reviewedTurns.Unlock()
+
+			a := &reviewUp{key: "ka"}
+			aSrv := httptest.NewServer(a)
+			t.Cleanup(aSrv.Close)
+
+			var mu sync.Mutex
+			var askPaths []string
+			var askBodies []string
+			bSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				isAsk := strings.Contains(string(b), "Before the assistant's last answer")
+				if isAsk {
+					mu.Lock()
+					askPaths = append(askPaths, r.URL.Path)
+					askBodies = append(askBodies, string(b))
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					if gjson.GetBytes(b, "prompt_cache_key").Exists() {
+						w.WriteHeader(http.StatusBadRequest)
+						io.WriteString(w, `{"error":{"message":"prompt_cache_key is not allowed"}}`)
+						return
+					}
+				}
+				switch r.URL.Path {
+				case "/v1/chat/completions":
+					if isAsk {
+						io.WriteString(w, `{"id":"c","object":"chat.completion","model":"big","choices":[{"index":0,"message":{"role":"assistant","content":"<think>check</think>\n\nREDO: missing check"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":5}}`)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, sse(
+						`data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"from kb"}}]}`,
+						`data: {"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+						`data: [DONE]`,
+					))
+				case "/v1/responses":
+					if isAsk {
+						io.WriteString(w, `{"id":"r","object":"response","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"REDO: missing check","annotations":[]}]}],"usage":{"input_tokens":9,"output_tokens":5}}`)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, sse(
+						`data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}`,
+						`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"m1","type":"message","role":"assistant","status":"in_progress","content":[]}}`,
+						`data: {"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`,
+						`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"from kb"}`,
+						`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"from kb","annotations":[]}]}],"usage":{"input_tokens":9,"output_tokens":3}}}`,
+					))
+				case "/v1/messages":
+					if isAsk {
+						io.WriteString(w, `{"id":"m1","type":"message","role":"assistant","model":"big","content":[{"type":"text","text":"REDO: missing check"}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":5}}`)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, sse(
+						`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","content":[],"model":"big","usage":{"input_tokens":9,"output_tokens":0}}}`,
+						`event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+						`event: content_block_delta`+"\n"+`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from kb"}}`,
+						`event: content_block_stop`+"\n"+`data: {"type":"content_block_stop","index":0}`,
+						`event: message_delta`+"\n"+`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+						`event: message_stop`+"\n"+`data: {"type":"message_stop"}`,
+					))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(bSrv.Close)
+
+			bProv := provider.Provider{ID: "b", Name: "B", Key: "kb", Models: []string{"big"}}
+			switch tc.proto {
+			case provider.Chat:
+				bProv.Chat = bSrv.URL + "/v1"
+			case provider.Responses:
+				bProv.Responses = bSrv.URL + "/v1"
+			case provider.Anthropic:
+				bProv.Anthropic = bSrv.URL
+			}
+			for _, x := range []struct {
+				p   provider.Provider
+				url string
+			}{
+				{provider.Provider{ID: "a", Name: "A", Key: "ka", Models: []string{"small"}, Chat: aSrv.URL + "/v1"}, aSrv.URL + "/v1"},
+				{bProv, bProv.Chat + bProv.Responses + bProv.Anthropic},
+			} {
+				if err := provider.Save(x.p); err != nil {
+					t.Fatal(err)
+				}
+				if err := catalog.SaveLive(x.p.ID, x.url, []catalog.Model{{ID: x.p.Models[0], Context: 64000}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := provider.SaveGroup(provider.Group{Name: "R", Members: []string{"a/small", "b/big"}, Routing: provider.Ordered, Review: "b/big"}); err != nil {
+				t.Fatal(err)
+			}
+
+			s := New()
+			code, out := postAs(t, s, "s1", chat("what is 2+2", nil, reviewLeast, `,"stream":true,"prompt_cache_key":"client-cache-key"`))
+			if code != 200 || !strings.Contains(out, "from kb") {
+				t.Fatalf("%d %s", code, out)
+			}
+			r := groupRoute(t, s)
+			if len(r.Tries) != 2 || r.Tries[0].Reviewed != "redo" || !strings.Contains(r.Tries[0].Error, "missing check") {
+				t.Fatalf("tries = %+v", r.Tries)
+			}
+			mu.Lock()
+			paths, bodies := append([]string(nil), askPaths...), append([]string(nil), askBodies...)
+			mu.Unlock()
+			for _, body := range bodies {
+				if gjson.Get(body, "prompt_cache_key").Exists() {
+					t.Fatalf("review sent prompt_cache_key: %s", body)
+				}
+				if gjson.Get(body, "stream").Bool() {
+					t.Fatalf("review sent stream=true: %s", body)
+				}
+			}
+			if len(paths) != 1 || paths[0] != tc.wantPath {
+				t.Fatalf("review went to %v, want [%s]", paths, tc.wantPath)
+			}
+		})
 	}
 }

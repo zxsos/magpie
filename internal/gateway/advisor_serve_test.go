@@ -40,9 +40,27 @@ func (u *advisedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := gjson.ParseBytes(b)
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	w.Header().Set("Content-Type", "text/event-stream")
 	if model := q.Get("model").String(); model == "adv-pro" || model == "adv-long" || model == "gemini-4-hydrogen" {
 		u.advisor = append(u.advisor, string(b))
+		if !q.Get("stream").Bool() {
+			w.Header().Set("Content-Type", "application/json")
+			if u.fail != 0 {
+				w.WriteHeader(u.fail)
+				io.WriteString(w, `{"error":{"message":"slow down","type":"rate_limit_error"}}`)
+				return
+			}
+			if u.empty {
+				io.WriteString(w, `{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":0}}`)
+				return
+			}
+			if u.truncated {
+				io.WriteString(w, `{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":1200}}`)
+				return
+			}
+			io.WriteString(w, `{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Check the tests first."},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":5}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
 		if u.fail != 0 {
 			w.WriteHeader(u.fail)
 			io.WriteString(w, `{"error":{"message":"slow down","type":"rate_limit_error"}}`)
@@ -61,6 +79,7 @@ func (u *advisedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, chatSSE("Check the tests first.", "", ""))
 		return
 	}
+	w.Header().Set("Content-Type", "text/event-stream")
 	u.exec = append(u.exec, string(b))
 	msgs := q.Get("messages").Array()
 	offered := false
@@ -649,4 +668,117 @@ func advisedRoutes(t *testing.T, s *Server) (lead, adv Route) {
 		t.Fatalf("routes: the request's %d, the advisor's %d", lead.ID, adv.ID)
 	}
 	return lead, adv
+}
+
+// #8870: advise asks the advisor model in its provider's own API (AskProtocol)
+// without translating from Messages or adding prompt_cache_key, strips leading
+// <think> blocks on Chat, and treats length truncation as adviceTruncated on
+// both Chat and Responses.
+func TestAdvisorInTheProvidersAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		proto     provider.Protocol
+		wantPath  string
+		truncated bool
+		wantText  string
+	}{
+		{name: "chat", proto: provider.Chat, wantPath: "/v1/chat/completions", wantText: "Check the tests first."},
+		{name: "chat truncated", proto: provider.Chat, wantPath: "/v1/chat/completions", truncated: true, wantText: adviceTruncated},
+		{name: "responses", proto: provider.Responses, wantPath: "/v1/responses", wantText: "Check the tests first."},
+		{name: "responses truncated", proto: provider.Responses, wantPath: "/v1/responses", truncated: true, wantText: adviceTruncated},
+		{name: "anthropic", proto: provider.Anthropic, wantPath: "/v1/messages", wantText: "Check the tests first."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			var mu sync.Mutex
+			var advPaths []string
+			var advBodies []string
+			execSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				q := gjson.ParseBytes(b)
+				w.Header().Set("Content-Type", "text/event-stream")
+				msgs := q.Get("messages").Array()
+				if len(msgs) > 0 && msgs[len(msgs)-1].Get("role").String() == "tool" {
+					io.WriteString(w, chatSSE("Done.", "", ""))
+					return
+				}
+				io.WriteString(w, chatSSE("Let me ask.", advisorTool, "{}"))
+			}))
+			t.Cleanup(execSrv.Close)
+
+			advSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				advPaths = append(advPaths, r.URL.Path)
+				advBodies = append(advBodies, string(b))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if gjson.GetBytes(b, "prompt_cache_key").Exists() {
+					w.WriteHeader(http.StatusBadRequest)
+					io.WriteString(w, `{"error":{"message":"prompt_cache_key is not allowed"}}`)
+					return
+				}
+				switch r.URL.Path {
+				case "/v1/chat/completions":
+					if tc.truncated {
+						io.WriteString(w, `{"id":"c","object":"chat.completion","model":"adv-pro","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":1200}}`)
+						return
+					}
+					io.WriteString(w, `{"id":"c","object":"chat.completion","model":"adv-pro","choices":[{"index":0,"message":{"role":"assistant","content":"<think>\nreasoning\n</think>\n\nCheck the tests first."},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":5}}`)
+				case "/v1/responses":
+					if tc.truncated {
+						io.WriteString(w, `{"id":"r","object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","id":"rs1","summary":[]}],"usage":{"input_tokens":9,"output_tokens":1200}}`)
+						return
+					}
+					io.WriteString(w, `{"id":"r","object":"response","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Check the tests first.","annotations":[]}]}],"usage":{"input_tokens":9,"output_tokens":5}}`)
+				case "/v1/messages":
+					io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"adv-pro","content":[{"type":"text","text":"Check the tests first."}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":5}}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(advSrv.Close)
+
+			advProv := provider.Provider{ID: "adv", Name: "Adv", Key: "k", Models: []string{"adv-pro"}}
+			switch tc.proto {
+			case provider.Chat:
+				advProv.Chat = advSrv.URL + "/v1"
+			case provider.Responses:
+				advProv.Responses = advSrv.URL + "/v1"
+			case provider.Anthropic:
+				advProv.Anthropic = advSrv.URL
+			}
+			for _, p := range []provider.Provider{
+				{ID: "v", Name: "V", Key: "k", Chat: execSrv.URL + "/v1", Models: []string{"glm-5.1"}},
+				advProv,
+			} {
+				if err := provider.Save(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			blocks := sendAdvised(t, New(), advisorTurn("v/glm-5.1", "adv/adv-pro"), false)
+			if got := blockTypes(blocks); got != "text,server_tool_use,advisor_tool_result,text" {
+				t.Fatalf("blocks %s: %v", got, blocks)
+			}
+			content, _ := blocks[2]["content"].(map[string]any)
+			if content["type"] != "advisor_result" || content["text"] != tc.wantText {
+				t.Fatalf("advice content = %v, want advisor_result %q", content, tc.wantText)
+			}
+			mu.Lock()
+			paths, bodies := append([]string(nil), advPaths...), append([]string(nil), advBodies...)
+			mu.Unlock()
+			for _, body := range bodies {
+				if gjson.Get(body, "prompt_cache_key").Exists() {
+					t.Fatalf("advisor sent prompt_cache_key: %s", body)
+				}
+				if gjson.Get(body, "stream").Bool() {
+					t.Fatalf("advisor sent stream=true: %s", body)
+				}
+			}
+			if len(paths) != 1 || paths[0] != tc.wantPath {
+				t.Fatalf("advisor went to %v, want [%s]", paths, tc.wantPath)
+			}
+		})
+	}
 }
